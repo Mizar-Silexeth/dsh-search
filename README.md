@@ -24,6 +24,7 @@
 | 多帧 zstd 读不了 | 自写帧边界扫描 + 逐帧解压（与 DSH 自身 `session-persistence-jsonl` 的扫描算法一致） |
 | 中文搜索精度 | 建索引时**逐汉字成词**，查询时把连续汉字折成**一个短语**（`"任 务 看 板"`），因此"任务看板"只匹配真正相邻出现的文本，不会因分词顺序散架 |
 | 索引期间不能卡住 GUI | 构建跑在 **worker 线程**里；主线程只收进度消息，会话与界面照常可用 |
+| 慢 FTS 查询不能卡死宿主 | 检索也跑在独立 worker；20 秒超时或被新查询替代时直接终止该 worker，主线程继续处理会话与 HTTP |
 | 重复记录占满结果 | 同一会话内文本相同的记录折叠（保留最权威的种类），并标注"另见 N 处" |
 | 标题不全 | 会话日志里的 `session/title` 为主，`storages/session_projcache.json` 为补充 |
 | 磁盘占用 | 正文一份 + contentless FTS 一份；实测 1.1GB 语料 → 约 450MB 索引 |
@@ -52,6 +53,19 @@
 
 索引库 `$DSH_HOME/search/index.sqlite`。它是**可再生的派生物**：损坏或版本不匹配时直接重建
 （`POST /plugins/dsh-search/build` 带 `{"full":true}`），不做兼容迁移。
+
+## 侧栏搜索桥接
+
+`POST /api/session/search` 会被本插件直接接管，返回官方 GUI 所需的同一 wire contract。
+这样侧栏搜索不再等待官方 `session-query-sqlite` 的全量 reconcile，而是查询本插件持续增量维护的索引。
+其它端点仍交回官方 gateway；索引异常时返回明确的 `search-unavailable`，不会静默卡死。
+
+回归测试：
+
+```bash
+node scripts/test-session-search-intercept.mjs
+node scripts/test-query-runner.mjs
+```
 
 ## 本地路由
 

@@ -4,9 +4,10 @@
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { homedir } from 'node:os'
 import { scanSessionDir } from '../src/host/scan.js'
 
-const root = '/Users/mac/.dsh/sessions'
+const root = join(homedir(), '.dsh', 'sessions')
 const rows = []
 const sink = { onHeader() {}, onTitle() {}, onDoc() {}, onFile() {} }
 

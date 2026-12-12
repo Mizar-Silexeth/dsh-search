@@ -208,7 +208,19 @@ export class Indexer {
         // 只有在"文件被重写"（scanSessionDir 判定 reset）时才丢弃旧文档重来。
         // 未变化的文件根本不会走到这里；确实变空了的文件由下面的 docs 归零处理。
         if (state.reset === true) this.index.deleteSession(state.sessionId)
-        this.index.saveFileState(state)
+        // ★ 2026-11-08 修复：`files.docs` 必须是**该会话累计文档数**，不能是本次增量数。
+        //
+        // 根因链（实测）：`state.docs` 是本次扫描新增的条数，增量时通常是 0。
+        // `saveFileState` 用它 upsert 覆盖 `files.docs` ⇒ 游标变成
+        // `byte_offset = 文件末尾, docs = 0`。
+        // 下次扫描的 `unchanged` 判据是 `state.docs > 0 && byteOffset === size`，
+        // docs 已为 0 ⇒ unchanged 永不成立 ⇒ 每次都重扫；
+        // 而重扫又因 byteOffset > 0 被判成 incremental，从末尾开始读 ⇒ 读到 0 条。
+        // 结果：该会话索引永久停在第一次建库那一刻
+        // （实测 session-58915594 停在 2026-09-03，而文件一直在长到 11-08）。
+        //
+        // 用 countDocs 取真实累计数（reset 后 docs 表已清空，所以天然自洽）。
+        this.index.saveFileState({ ...state, docs: this.index.countDocs(state.sessionId) })
         // docs 是**会话累计文档数**，不是本次扫描的增量。
         // 增量扫描（unchanged / 只追加）时 state.docs 是"这次新增几条"，
         // 直接写进去会把已有会话的文档数打回 0，UI 的会话下拉就只剩刚扫到的那几个。

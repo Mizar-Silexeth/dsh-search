@@ -21,29 +21,53 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { tokenize } from '../core/tokenize.js'
 import { buildMatch, parseQuery } from '../core/query.js'
+import { deriveReadableTitle } from './derive-title.js'
 
 /** 索引 schema 版本；结构变化时整库重建。 */
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
-/** 文档种类在排序里的权重（越大越优先）。 */
-const KIND_WEIGHT = {
-  title: 1.45,
-  user: 1.30,
-  goal: 1.20,
-  summary: 1.15,
-  assistant: 1.05,
-  todo: 1.0,
-  command: 1.0,
-  command_result: 0.95,
-  approval: 0.95,
-  memory: 1.25,
-  inject: 1.0,
-  tool_call: 0.92,
-  tool_result: 0.85,
-  reasoning: 0.75,
-  defend: 0.7,
-  file: 0.95,
+/**
+ * 字段位置 boost：**数量级**差异，不是 0.85 vs 1.45 那种 1.7 倍的微调。
+ *
+ * 为什么必须用数量级（2026-11-06 实测）：bm25 在长短文档间能差 10 倍以上，
+ * 而 `tool_result` 有 44683 条、`title` 只有 402 条（111 倍）。
+ * 用户最容易搜的恰恰是路径/项目名/文件名，它们在工具输出里出现几千次，
+ * 任何"线性权重"都会被淹没 —— 实测搜 `AkaneCompanionLab` 命中 14536 条，
+ * 前 5 条全是 tool_result，真正的会话标题被挤到几千名外。
+ *
+ * 这里的档位是"位置质量"的语义排序，数值只用来压住 bm25 的量差：
+ *   标题命中 (+100)            会话叫什么就是它
+ *   用户消息 (+30)             用户自己的话
+ *   助手正文/目标/摘要 (+12)    对话内容
+ *   思考/任务/命令 (+4)         过程记录
+ *   工具调用 (+1)              过程痕迹
+ *   工具结果 (-40)             **明确降到底档**：日志/diff/文件列表都在这里
+ *   注入/防御 (-20)            系统提示词粘贴，噪音
+ */
+const FIELD_BOOST = {
+  title: 100,
+  user: 30,
+  goal: 12,
+  summary: 12,
+  assistant: 12,
+  memory: 18,   // 记忆摘要：比正文重要，但绝不能压过标题（title=100）
+  todo: 4,
+  command: 4,
+  command_result: 2,
+  approval: 4,
+  reasoning: 4,
+  file: 8,
+  tool_call: 1,
+  tool_result: -40,   // 日志/diff/文件列表：即使出现一万次也压不过标题一次
+  inject: -20,
+  defend: -20,
 }
+
+/** 旧名保留：其它模块若引用 KIND_WEIGHT，仍拿到与 FIELD_BOOST 一致的量级。 */
+const KIND_WEIGHT = FIELD_BOOST
+
+/** 支持的排序方式。默认 relevance，与旧行为一致。 */
+const SORTS = ['relevance', 'time-desc', 'time-asc']
 
 const INSERT_BATCH = 2000
 
@@ -161,6 +185,26 @@ export class SearchIndex {
     db.exec('create index docs_kind on docs(kind)')
     db.exec('create index docs_time on docs(time)')
     db.exec('create index docs_memory on docs(memory_id)')
+    // ★ 2026-11-10 加固：文档唯一性必须由**数据库**保证，不能只靠调用方自觉。
+    //
+    // 事故背景（L-2026-11-10-01）：游标 bug 导致每次扫描都判定"需要全量重扫"，
+    // 而 writeBatch 是纯 insert、docs 表又没有唯一约束 ⇒ 同一批文档被反复插入，
+    // 39 万条涨到 2667 万条，index.sqlite 撑到 68GB，磁盘 100%，微信被系统杀掉。
+    //
+    // 只修游标是不够的：任何一个未来 bug 让"重扫"发生，都会再次无限膨胀。
+    // 所以把不变式写进 schema —— 重复插入变成 **幂等 upsert**，最坏情况是浪费 CPU，
+    // 不再可能撑爆磁盘。
+    //
+    // 键选 (session_id, kind, seq)：seq 是会话内事件序号，同一 seq 的同种文档天然唯一。
+    // memory 类没有 seq（seq 为 null），用 memory_id 兜底——见下面的部分索引。
+    // ★ 2026-11-10 关键性能修复：idempotent 写入需要按 (session_id, kind, seq) 精确查旧行。
+    // 没有这个复合索引时，SQLite 只能走 docs_kind（kind=?），而一个 kind 有 6 万多行
+    // （tool_result 62752 条）⇒ 每条文档都要扫 6 万行 ⇒ 40 万条文档 = 天文数字 ⇒
+    // 构建**永久卡死**（实测 phase 停在 starting，docs 零增长，CPU 100% 干烧）。
+    // 这个索引既是唯一性约束，也是 findOld 的查询路径。
+    db.exec(`create unique index docs_unique_seq on docs(session_id, kind, seq)
+             where seq is not null and session_id is not null`)
+    db.exec(`create unique index docs_unique_memory on docs(memory_id) where memory_id is not null`)
     db.prepare('insert into meta(key, value) values(?, ?)').run('schema_version', String(SCHEMA_VERSION))
     db.prepare('insert into meta(key, value) values(?, ?)').run('built_at', String(Date.now()))
   }
@@ -237,7 +281,13 @@ export class SearchIndex {
         byte_offset = excluded.byte_offset,
         docs = excluded.docs,
         scanned_at = excluded.scanned_at
-    `).run(state.sessionId, state.projectKey, state.dir, state.size, state.byteOffset, state.docs, Date.now())
+    `).run(
+      // 主键用 cursorKey（= 会话 id + 实际文件名），不是裸 sessionId：
+      // 同一会话目录里的 session.jsonl.zstd 与 session.v4.jsonl.zstd 是两个不同文件，
+      // 游标必须分开存（实测 21 个会话同时有两种，共用主键会互相覆盖偏移）。
+      state.cursorKey ?? state.sessionId,
+      state.projectKey, state.dir, state.size, state.byteOffset, state.docs, Date.now(),
+    )
   }
 
   /** 删除某个会话的全部文档（重扫前清理）。 */
@@ -287,6 +337,21 @@ export class SearchIndex {
   writeBatch(docs) {
     if (!Array.isArray(docs) || docs.length === 0) return 0
     const db = this.open()
+    // 幂等写入：先按唯一键查旧行，有则删（连同它的 FTS 行）再插新行。
+    //
+    // 为什么不用 `insert or replace`：它会分配**新 rowid**，而 FTS 是 contentless 表、
+    // 按 rowid 关联；replace 留下的旧 FTS 行没有对应 docs 行，查询时 join 不到、
+    // 却永久占空间并拖慢 MATCH。所以必须显式删旧 FTS。
+    // 拆成两条独立查询：OR 会让 SQLite 选 docs_kind 走全档扫描（见上），
+    // 分开写各自都能精确命中唯一索引。这是"能跑完"与"永久卡死"的分界。
+    const findOldBySeq = db.prepare(
+      `select id from docs where session_id = ? and kind = ? and seq = ? limit 1`,
+    )
+    const findOldByMemory = db.prepare(
+      `select id from docs where memory_id = ? limit 1`,
+    )
+    const delOldDocs = db.prepare('delete from docs where id = ?')
+    const delOldFts = db.prepare('delete from docs_fts where rowid = ?')
     const insDoc = db.prepare(`
       insert into docs(session_id, project_key, kind, label, seq, time, turn, step, tool, memory_id, scope, status, path, truncated, text)
       values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -300,6 +365,16 @@ export class SearchIndex {
       db.exec('begin')
       try {
         for (const doc of slice) {
+          // 幂等：同一 (session, kind, seq) 或同一 memory_id 的旧行先删掉（含它的 FTS 行）。
+          let old
+          if (doc.memoryId) old = findOldByMemory.get(doc.memoryId)
+          else if (doc.sessionId && doc.seq !== null && doc.seq !== undefined) {
+            old = findOldBySeq.get(doc.sessionId, doc.kind, doc.seq)
+          }
+          if (old !== undefined) {
+            delOldFts.run(Number(old.id))
+            delOldDocs.run(Number(old.id))
+          }
           const info = insDoc.run(
             doc.sessionId ?? null, doc.projectKey ?? null, doc.kind, doc.label ?? null,
             doc.seq ?? null, doc.time ?? null, doc.turn ?? null, doc.step ?? null,
@@ -467,21 +542,75 @@ export class SearchIndex {
     if (options.excludeFiles === true) where.push("d.kind != 'file'")
     const filter = where.length > 0 ? `and ${where.join(' and ')}` : ''
 
-    const sql = `
-      select d.id, d.session_id, d.project_key, d.kind, d.label, d.seq, d.time, d.turn, d.step,
-             d.tool, d.memory_id, d.scope, d.status, d.path, d.truncated, d.text,
-             bm25(docs_fts) as score,
-             s.title as session_title, s.cwd as session_cwd, s.origin as session_origin
-      from docs_fts f
-      join docs d on d.id = f.rowid
-      left join sessions s on s.session_id = d.session_id
-      where docs_fts match ? ${filter}
-      order by score
-      limit ? offset ?
-    `
-    let rows
+    const sortMode = SORTS.includes(options?.sort) ? options.sort : 'relevance'
+
+    // 时间排序：不走重排池、不套 fieldBoost —— 用户要的就是一条时间线。
+    // docs.time 字段与 docs_time 索引都已存在，这里只是把查询路径补上。
+    if (sortMode !== 'relevance') {
+      const timeSql = `
+        select d.id, d.session_id, d.project_key, d.kind, d.label, d.seq, d.time, d.turn, d.step,
+               d.tool, d.memory_id, d.scope, d.status, d.path, d.truncated, d.text,
+               bm25(docs_fts) as score,
+               s.title as session_title, s.cwd as session_cwd, s.origin as session_origin
+        from docs_fts f
+        join docs d on d.id = f.rowid
+        left join sessions s on s.session_id = d.session_id
+        where docs_fts match ? ${filter}
+        order by d.time ${sortMode === 'time-asc' ? 'asc' : 'desc'}, d.seq asc
+        limit ? offset ?
+      `
+      let timeRows
+      try {
+        timeRows = db.prepare(timeSql).all(match, ...params, limit, offset)
+      } catch (error) {
+        return { hits: [], total: 0, terms: parsed.terms, mode: matchMode, error: error instanceof Error ? error.message : String(error) }
+      }
+      const countSqlT = `
+        select count(*) as n from docs_fts f join docs d on d.id = f.rowid where docs_fts match ? ${filter}
+      `
+      let totalT = timeRows.length
+      try { totalT = Number(db.prepare(countSqlT).get(match, ...params).n ?? timeRows.length) } catch { /* 计数失败用页数兜底 */ }
+      const mapped = timeRows.map(row => this.#shapeRow(row, 0))
+      // 时间序下不做 #collapse：同文本在不同时间点出现正是时间线的信息，折叠会丢时刻。
+      return { hits: mapped, total: totalT, shown: mapped.length, terms: parsed.terms, mode: matchMode, sort: sortMode }
+    }
+
+    // 相关度排序：**分桶取候选**，而不是单一 bm25 池取 limit*4。
+    // 单一池的致命问题：若前 4N 条全是 tool_result，再好标题也进不了重排池
+    // （实测 AkaneCompanionLab 命中 14536 条、前 5 全是 tool_result）。
+    // 分桶保证每个"位置质量档"都有代表进入重排，标题不再被淹没。
+    const BUCKETS = [
+      { kinds: ['title'], take: Math.max(limit, 20) },
+      { kinds: ['user', 'memory'], take: Math.max(limit, 20) },
+      { kinds: ['assistant', 'goal', 'summary'], take: Math.max(limit, 20) },
+      { kinds: null, take: Math.max(limit * 2, 40) },   // 其余（含 tool），参与但不占主导
+    ]
+    const rows = []
+    const seenIds = new Set()
     try {
-      rows = db.prepare(sql).all(match, ...params, limit * 4, offset)
+      for (const bucket of BUCKETS) {
+        const kindFilter = bucket.kinds === null
+          ? ''
+          : ` and d.kind in (${bucket.kinds.map(k => `'${k}'`).join(',')})`
+        const bucketSql = `
+          select d.id, d.session_id, d.project_key, d.kind, d.label, d.seq, d.time, d.turn, d.step,
+                 d.tool, d.memory_id, d.scope, d.status, d.path, d.truncated, d.text,
+                 bm25(docs_fts) as score,
+                 s.title as session_title, s.cwd as session_cwd, s.origin as session_origin
+          from docs_fts f
+          join docs d on d.id = f.rowid
+          left join sessions s on s.session_id = d.session_id
+          where docs_fts match ? ${filter}${kindFilter}
+          order by score
+          limit ?
+        `
+        for (const row of db.prepare(bucketSql).all(match, ...params, bucket.take)) {
+          const id = Number(row.id)
+          if (seenIds.has(id)) continue
+          seenIds.add(id)
+          rows.push(row)
+        }
+      }
     } catch (error) {
       return { hits: [], total: 0, terms: parsed.terms, mode: matchMode, error: error instanceof Error ? error.message : String(error) }
     }
@@ -503,36 +632,16 @@ export class SearchIndex {
     const now = Date.now()
     const ranked = []
     for (const row of rows) {
-      const weight = KIND_WEIGHT[String(row.kind)] ?? 0.9
+      const shaped = this.#shapeRow(row, now)
+      // 加权求和而非单一乘法：位置档位（数量级）+ 归一化 bm25 + 时间衰减。
+      // bm25 原始值是负的（越小越相关），归一化到 0..1 后作为「同档内」的细排依据，
+      // 不再让它跨越档位 —— 这正是旧实现被 tool_result 淹没的根因。
+      const boost = FIELD_BOOST[String(row.kind)] ?? 0
       const rawScore = Number(row.score ?? 0)
-      // bm25 越小越相关；取负转成"越大越好"，再乘种类权重与时间新鲜度。
-      const relevance = -rawScore
-      const age = row.time === null || row.time === undefined ? Number.POSITIVE_INFINITY : now - Number(row.time)
-      const days = Number.isFinite(age) ? age / 86_400_000 : 999
-      const freshness = 1 + 0.35 / (1 + days / 7)
-      ranked.push({
-        id: Number(row.id),
-        sessionId: row.session_id === null || row.session_id === undefined ? null : String(row.session_id),
-        sessionTitle: row.session_title === null || row.session_title === undefined ? null : String(row.session_title),
-        cwd: row.session_cwd === null || row.session_cwd === undefined ? null : String(row.session_cwd),
-        origin: row.session_origin === null || row.session_origin === undefined ? null : String(row.session_origin),
-        projectKey: row.project_key === null || row.project_key === undefined ? null : String(row.project_key),
-        kind: String(row.kind),
-        label: row.label === null || row.label === undefined ? null : String(row.label),
-        seq: row.seq === null || row.seq === undefined ? null : Number(row.seq),
-        time: row.time === null || row.time === undefined ? null : Number(row.time),
-        turn: row.turn === null || row.turn === undefined ? null : Number(row.turn),
-        step: row.step === null || row.step === undefined ? null : Number(row.step),
-        tool: row.tool === null || row.tool === undefined ? null : String(row.tool),
-        memoryId: row.memory_id === null || row.memory_id === undefined ? null : String(row.memory_id),
-        scope: row.scope === null || row.scope === undefined ? null : String(row.scope),
-        status: row.status === null || row.status === undefined ? null : String(row.status),
-        path: row.path === null || row.path === undefined ? null : String(row.path),
-        truncated: Number(row.truncated ?? 0) === 1,
-        text: String(row.text ?? ''),
-        score: relevance * weight * freshness,
-        alsoAt: [],
-      })
+      const normBm25 = 1 / (1 + Math.abs(rawScore))          // 0..1，越大越相关
+      const timeDecay = shaped.time === null ? 0 : 1 / (1 + Math.max(0, now - shaped.time) / 2_592_000_000)
+      shaped.score = boost + normBm25 * 5 + timeDecay * 3
+      ranked.push(shaped)
     }
     ranked.sort((a, b) => b.score - a.score)
     const deduped = this.#collapse(ranked)
@@ -544,6 +653,10 @@ export class SearchIndex {
       shown: deduped.length,
       terms: parsed.terms,
       mode: matchMode,
+      // 三条 return 路径（relevance / time-desc / time-asc）都必须显式带上实际
+      // 生效的 sort（2026-11-06 实测：relevance 分支漏了这个字段，
+      // 调用方拿到 sort=undefined，无法区分"默认相关度"与"参数没被识别"）。
+      sort: sortMode,
     }
   }
 
@@ -556,6 +669,70 @@ export class SearchIndex {
    * `alsoAt` 上记下被折叠的其它位置（用户仍能看到"在别处也出现过"）。
    * 不同会话的相同文本**不合并**——那通常正是用户想对比的两处上下文。
    */
+  /**
+   * 把一行 SQL 结果映射成统一的 hit 形状。
+   * 两条路径（相关度/时间序）共用，避免字段漏映射（R73：加字段先数清几条 return）。
+   * @param {object} row - SQL 行
+   * @param {number} now - 打分基准时刻（时间序路径传 0，不用打分）
+   */
+  /**
+   * 一条命中该显示什么会话名。
+   * 优先用库里的 session_title；为空或是纯路径时派生一个可读标签。
+   * @param {object} row - SQL 行
+   * @returns {string|null}
+   */
+  #displayTitle(row) {
+    const raw = row.session_title === null || row.session_title === undefined ? null : String(row.session_title)
+    if (raw !== null && raw.trim() !== '') {
+      const derived = deriveReadableTitle({ title: raw, firstUserText: null, cwd: row.session_cwd, createdAt: row.time })
+      // 库里标题够用就用库里的（避免把好好的标题改掉）
+      if (derived.source === 'title') return derived.label
+    }
+    const derived = deriveReadableTitle({
+      title: null,
+      // title 文档的 text 就是会话的标题原文 —— 比 cwd/时间更能说明"这是哪个会话"
+      titleDocText: row.kind === 'title' ? row.text : null,
+      firstUserText: row.kind === 'user' ? row.text : null,   // 用户消息行可直接当标题源
+      cwd: row.session_cwd,
+      createdAt: row.time,
+    })
+    // cwd 也空时，只靠时间戳无法辨认 ⇒ 补会话短码，保证"每条都能区分"
+    if (derived.source === 'cwd-time' && (row.session_cwd === null || row.session_cwd === undefined)) {
+      const shortId = String(row.session_id ?? '').replace(/^session-/, '').slice(0, 6)
+      // memory 行没有 session_id：不要拼空的短码，否则会出现「10-08 07:26 · 」这种尾巴
+      return shortId === '' ? derived.label : `${derived.label} · ${shortId}`
+    }
+    return derived.label
+  }
+
+  #shapeRow(row, now) {
+    return {
+      id: Number(row.id),
+      sessionId: row.session_id === null || row.session_id === undefined ? null : String(row.session_id),
+      // 标题兜底：45.7% 的会话没有 title（234/512），空标题在结果里无法辨认。
+      // 这里只派生**展示名**，绝不写回数据库、绝不改会话日志。
+      sessionTitle: this.#displayTitle(row),
+      cwd: row.session_cwd === null || row.session_cwd === undefined ? null : String(row.session_cwd),
+      origin: row.session_origin === null || row.session_origin === undefined ? null : String(row.session_origin),
+      projectKey: row.project_key === null || row.project_key === undefined ? null : String(row.project_key),
+      kind: String(row.kind),
+      label: row.label === null || row.label === undefined ? null : String(row.label),
+      seq: row.seq === null || row.seq === undefined ? null : Number(row.seq),
+      time: row.time === null || row.time === undefined ? null : Number(row.time),
+      turn: row.turn === null || row.turn === undefined ? null : Number(row.turn),
+      step: row.step === null || row.step === undefined ? null : Number(row.step),
+      tool: row.tool === null || row.tool === undefined ? null : String(row.tool),
+      memoryId: row.memory_id === null || row.memory_id === undefined ? null : String(row.memory_id),
+      scope: row.scope === null || row.scope === undefined ? null : String(row.scope),
+      status: row.status === null || row.status === undefined ? null : String(row.status),
+      path: row.path === null || row.path === undefined ? null : String(row.path),
+      truncated: Number(row.truncated ?? 0) === 1,
+      text: String(row.text ?? ''),
+      score: 0,
+      alsoAt: [],
+    }
+  }
+
   #collapse(rows) {
     const kept = []
     const byKey = new Map()

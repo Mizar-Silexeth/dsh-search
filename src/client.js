@@ -177,7 +177,20 @@ function Hit({ hit, onOpenSession }) {
     onClick: event => { event.stopPropagation(); void toggle() },
   }, busy ? '读取中…' : (expanded === null ? '原文' : '收起')))
 
-  return h('div', { style: styles.hit, 'data-dsh-plugin': 'dsh-search', 'data-dsh-part': 'hit' },
+  const canOpen = hit.sessionId !== null && hit.sessionId !== undefined
+  return h('div', {
+    style: { ...styles.hit, cursor: canOpen ? 'pointer' : 'default' },
+    'data-dsh-plugin': 'dsh-search',
+    'data-dsh-part': 'hit',
+    role: canOpen ? 'button' : undefined,
+    tabIndex: canOpen ? 0 : undefined,
+    onClick: canOpen ? () => onOpenSession(hit.sessionId) : undefined,
+    onKeyDown: canOpen ? event => {
+      if (event.key !== 'Enter' && event.key !== ' ') return
+      event.preventDefault()
+      onOpenSession(hit.sessionId)
+    } : undefined,
+  },
     h('div', { style: styles.hitHead }, ...head),
     h(Snippet, { snippet: hit.snippet }),
     h('div', { style: { marginTop: 6, display: 'flex', gap: 6 } }, ...actions),
@@ -186,7 +199,7 @@ function Hit({ hit, onOpenSession }) {
 }
 
 /** 搜索面板本体。 */
-function SearchPanel({ onClose, onOpenSession }) {
+function SearchPanel({ onClose, onOpenSession, notice = '' }) {
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState('all')
   const [match, setMatch] = useState('all')
@@ -315,6 +328,7 @@ function SearchPanel({ onClose, onOpenSession }) {
           : h('button', { type: 'button', style: styles.buttonDim, onClick: () => void build(true) }, '重建索引'),
       ),
       error !== '' ? h('div', { style: styles.err }, error) : null,
+      notice !== '' ? h('div', { style: styles.err }, notice) : null,
       h('div', { style: styles.body },
         result === null
           ? h('div', { style: styles.empty }, '输入关键词后回车。多个词用空格分隔（都要命中）；引号内为整串短语；词前减号表示排除。')
@@ -330,49 +344,121 @@ function SearchPanel({ onClose, onOpenSession }) {
   )
 }
 
-/** 侧边栏入口：一个按钮，点开面板。 */
+
+/** 从设置页打开会话后，关闭设置模态；主会话由 uiWorkspace 负责导航。 */
+function closeSettingsDialog() {
+  const dialog = document.querySelector('[data-shortcut-modal="settings"][role="dialog"][aria-modal="true"]')
+  const mask = dialog?.parentElement?.querySelector(':scope > [aria-hidden="true"]')
+  if (mask && typeof mask.click === 'function') mask.click()
+}
+
+
+/** 侧栏行是官方导航入口；即使当前设置页上下文没有 uiWorkspace，也能靠它跳转。 */
+function clickSidebarSession(sessionId) {
+  const key = `session:${sessionId}`
+  for (const row of document.querySelectorAll('[data-row-key]')) {
+    if (row.getAttribute('data-row-key') === key) {
+      row.click()
+      return true
+    }
+  }
+  return false
+}
+
+/** 设置页「通用」分区里的一行：全局搜索入口，点开面板（2026-10-15 自侧边栏迁入，界面降噪）。 */
 function SearchEntry(props) {
   const [open, setOpen] = useState(false)
-  const wide = props?.wide !== false
+  const [notice, setNotice] = useState('')
 
-  const openSession = useCallback(sessionId => {
+  /**
+   * 打开命中的会话。已归档的会话必须先取消归档——DSH 客户端在
+   * `clearArchivedCurrent` 里会把「当前会话命中归档集合」直接清空，
+   * 所以单纯 `sessions.open(id)` 对归档会话是无声失败（2026-11-30 实测）。
+   * 取消归档失败时保留面板并给出可读原因，绝不静默吞掉。
+   */
+  const openSession = useCallback(async sessionId => {
+    if (sessionId === undefined || sessionId === null) return
+    setNotice('')
+    const workspaces = props?.workspaces
+    const archived = workspaces?.list?.getSnapshot?.()?.archivedSessionIds ?? []
+    const isArchived = Array.isArray(archived) && archived.includes(sessionId)
+    if (isArchived) {
+      try {
+        await workspaces.unarchiveSession(sessionId)
+      } catch (cause) {
+        setNotice(`该会话已归档，取消归档失败：${cause instanceof Error ? cause.message : String(cause)}`)
+        return
+      }
+    }
     try {
-      props?.sessions?.open?.(sessionId)
+      if (!clickSidebarSession(sessionId)) {
+        const uiWorkspace = props?.uiWorkspace
+        const open = typeof uiWorkspace?.openSession === 'function'
+          ? uiWorkspace.openSession
+          : props?.sessions?.open
+        if (typeof open !== 'function') {
+          setNotice('打开失败：当前 DSH 未提供会话打开接口，侧栏也未找到该会话')
+          return
+        }
+        await open.call(uiWorkspace ?? props?.sessions, sessionId)
+      }
+      closeSettingsDialog()
       setOpen(false)
-    } catch {
-      // 会话已归档或不存在：面板保持打开，用户还能继续看结果。
+    } catch (cause) {
+      setNotice(`打开失败：${cause instanceof Error ? cause.message : String(cause)}`)
     }
   }, [props])
 
-  return h('div', { 'data-dsh-plugin': 'dsh-search', 'data-dsh-part': 'entry' },
+  return h('div', { 'data-dsh-plugin': 'dsh-search', 'data-dsh-part': 'entry', style: settingsRow.row },
+    h('div', { style: settingsRow.text },
+      h('div', { style: settingsRow.label }, '全局搜索'),
+      h('div', { style: settingsRow.hint }, '搜索会话标题、聊天记录与长期记忆'),
+    ),
     h('button', {
       type: 'button',
-      style: styles.entry,
-      title: '全局搜索（会话标题 / 聊天记录 / 长期记忆）',
+      style: settingsRow.button,
       onClick: () => setOpen(true),
-    },
-      h('span', { style: { fontSize: 14, lineHeight: 1 } }, '⌕'),
-      wide ? h('span', null, '全局搜索') : null,
-    ),
-    open ? h(SearchPanel, { onClose: () => setOpen(false), onOpenSession: openSession }) : null,
+    }, '打开'),
+    open ? h(SearchPanel, {
+      onClose: () => { setOpen(false); setNotice('') },
+      onOpenSession: openSession,
+      notice,
+    }) : null,
   )
+}
+
+/** 设置行样式：与「通用」分区既有行一致的 标签+说明 / 右侧动作 两栏。 */
+const settingsRow = {
+  row: {
+    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16,
+    padding: '10px 0', width: '100%',
+  },
+  text: { minWidth: 0 },
+  label: { fontSize: 14, color: 'var(--dsw-alias-label-primary)' },
+  hint: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', marginTop: 2 },
+  button: {
+    flex: 'none', fontSize: 13, padding: '5px 14px', borderRadius: 8,
+    border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-1)',
+    color: 'var(--dsw-alias-label-primary)', cursor: 'pointer',
+  },
 }
 
 export const name = 'dsh-search-client'
 
 /** 侧边栏入口 + 打开会话。 */
-export const inject = ['slots', 'sessions']
+export const inject = ['slots', 'sessions', 'workspaces']
 
 export function apply(ctx) {
   ctx.effect(() => {
-    const dispose = ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
-      name: 'sidebar.footer.action',
+    // 2026-10-15 界面降噪：入口自侧边栏底部迁入「设置 → 通用」，侧边栏不再挂常驻按钮。
+    const dispose = ctx.slots.inject('settings.general.item', () => ctx.slots.register({
+      name: 'settings.general.item',
       id: 'dsh-search',
-      // 排在设置等既有入口前面：搜索是高频动作。
-      order: -10,
+      // 排在「当前版本」等收尾行之前、常规偏好之后。
+      order: 50,
       label: () => '全局搜索',
-      inject: () => ({ sessions: ctx.get('sessions') }),
+      inject: () => ({ sessions: ctx.get('sessions'), workspaces: ctx.get('workspaces'), uiWorkspace: ctx.get('uiWorkspace') }),
     }, SearchEntry))
     return () => { dispose() }
-  }, 'dsh-search: sidebar entry')
+  }, 'dsh-search: settings row')
 }

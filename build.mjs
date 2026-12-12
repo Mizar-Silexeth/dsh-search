@@ -1,8 +1,9 @@
 /**
  * dsh-search 打包：两个半区各出一个 bundle。
- *   lib/index.js    —— host 半区（ESM / node），含 worker 与各扫描器
- *   lib/worker.js   —— 索引构建线程（worker_threads 按路径加载，必须单独产出）
- *   lib/client.js   —— 浏览器半区（按 DSH 的 __ModuleLoader__ 协议包装）
+ *   lib/index.js       —— host 半区（ESM / node），含 worker 与各扫描器
+ *   lib/worker.js      —— 索引构建线程（worker_threads 按路径加载，必须单独产出）
+ *   lib/query-worker.js —— 同步 FTS 查询线程（避免阻塞 Host 事件循环）
+ *   lib/client.js      —— 浏览器半区（按 DSH 的 __ModuleLoader__ 协议包装）
  *
  * 客户端把平台模块标成 external，由加载器注入；host 侧除 node 内置模块外全部内联，
  * 保证插件目录自包含（不依赖 profile 的 node_modules 解析）。
@@ -53,6 +54,15 @@ await build({
   ...common,
   entryPoints: [join(root, 'src/host/worker.js')],
   outfile: join(root, 'lib/worker.js'),
+  format: 'esm',
+  platform: 'node',
+  target: 'node22.19',
+})
+
+await build({
+  ...common,
+  entryPoints: [join(root, 'src/host/query-worker.js')],
+  outfile: join(root, 'lib/query-worker.js'),
   format: 'esm',
   platform: 'node',
   target: 'node22.19',

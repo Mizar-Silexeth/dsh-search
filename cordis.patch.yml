@@ -1,5 +1,5 @@
 # dsh-search：全局检索（会话标题 / 全部聊天记录 / 长期记忆）。
-# 安装：dsh plugin --profile web add /Users/mac/dsh-hardening/plugins-src/dsh-search
+# 安装：dsh plugin --profile web add <local-plugins-dir>/dsh-search
 - insert:
     - id: dsh-search
       name: dsh-search

@@ -8,7 +8,7 @@
  * 生命周期与资源纪律（Cordis）：
  *   - 索引库连接、worker、定时器、路由全部挂在 `ctx.effect()` 上，插件卸载即净；
  *   - 索引是**可再生的派生物**，库损坏或 schema 过期时重建是唯一恢复路径，不做兼容迁移；
- *   - 检索走主线程的只读连接（毫秒级），只有"构建/更新"才进 worker。
+ *   - 检索在独立 worker 中执行，主线程只负责接收结果；超时或新查询会终止旧 worker。
  */
 
 import { existsSync } from 'node:fs'
@@ -16,6 +16,8 @@ import { homedir } from 'node:os'
 import { Worker } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
 import { SearchIndex } from './host/index-db.js'
+import { SearchQueryRunner } from './host/query-runner.js'
+import { tryServeSessionSearch } from './host/session-search-intercept.js'
 import { readProjectedTitles } from './host/projcache.js'
 import { READ_TOOL, SEARCH_TOOL, parseTime, renderDoc, renderResults } from './host/tool.js'
 import { dshHome, defaultFileRoots, indexDbPath, memgasRoot, sessionsRoot } from './core/paths.js'
@@ -32,6 +34,13 @@ const TEXT_OUTPUT = {
 
 export const name = 'dsh-search'
 
+/** 工具注册幂等：旧 fiber 未清理注册时保留现有工具，避免重复注册阻断整个插件。 */
+function registerToolOnce(ctx, definition) {
+  if (typeof ctx.tools.get === 'function' && ctx.tools.get(definition.name) !== undefined) return () => {}
+  return ctx.tools.register(definition)
+}
+
+
 /**
  * 硬依赖：工具注册需要 `tools`，自动增量索引需要 `timer`。
  *
@@ -41,6 +50,18 @@ export const name = 'dsh-search'
  * 可选路径，缺 Web 时检索工具照常可用。
  */
 export const inject = ['tools', 'timer']
+
+/**
+ * Route the sidebar search endpoint, then await the official request chain.
+ *
+ * `next()` owns the complete HTTP response transfer. Returning without
+ * awaiting it detaches client-disconnect rejections from the Web server's
+ * per-request error boundary and lets one canceled request terminate the Host.
+ */
+export async function forwardConnectionRequest(req, res, next, index, logger) {
+  if (await tryServeSessionSearch(req, res, index, logger)) return
+  await next()
+}
 
 /**
  * 插件配置 schema。
@@ -165,6 +186,10 @@ function searchOptions(input, config, limitCap) {
   const until = Number.isFinite(input.until) ? Number(input.until) : parseTime(input.until)
   if (Number.isFinite(since)) options.since = since
   if (Number.isFinite(until)) options.until = until
+  // 排序方式：默认 relevance（与旧行为逐字节一致，不破坏既有调用方）。
+  const SORTS = ['relevance', 'time-desc', 'time-asc']
+  const sort = typeof input.sort === 'string' && SORTS.includes(input.sort) ? input.sort : 'relevance'
+  options.sort = sort
   return options
 }
 
@@ -184,6 +209,13 @@ export function apply(ctx, config = {}) {
 
   const index = new SearchIndex(dbPath)
   index.open()
+  const queryRunner = new SearchQueryRunner(dbPath)
+
+  // The official sidebar endpoint reconciles every stale session before querying.
+  // Serve the same wire contract from our incrementally refreshed index so the
+  // search box stays responsive even while the official backend is catching up.
+  ctx.on('connection/request', (req, res, next) =>
+    forwardConnectionRequest(req, res, next, queryRunner, console))
 
   /** 构建状态：worker 是唯一写入者，这里只保存主线程可见的进度快照。 */
   const state = {
@@ -255,11 +287,11 @@ export function apply(ctx, config = {}) {
   }
 
   // 模型工具：与用户界面共用同一个索引，保证"模型搜到的"和"人搜到的"一致。
-  ctx.effect(() => ctx.tools.register({
+  ctx.effect(() => registerToolOnce(ctx, {
     ...SEARCH_TOOL,
     output: TEXT_OUTPUT,
     async execute(args) {
-      if (!existsSync(dbPath) || index.stats().docs === 0) {
+      if (!existsSync(dbPath)) {
         return '检索索引还没有建立。请让用户在 DSH Web GUI 的「全局搜索」面板里点一次「建立索引」，或稍等自动索引完成。'
       }
       const options = searchOptions(args ?? {}, settings, 100)
@@ -267,13 +299,13 @@ export function apply(ctx, config = {}) {
       if (scope === 'memory') options.memoryOnly = true
       if (scope === 'sessions') { options.memoryOnly = false; options.excludeFiles = true }
       if (scope === 'files') options.kinds = ['file']
-      const result = index.search(options)
+      const result = await queryRunner.search(options)
       if (result.error !== undefined) return `检索失败：${result.error}`
       return renderResults(result, options.query, snippetFor)
     },
   }), 'dsh-search: search tool')
 
-  ctx.effect(() => ctx.tools.register({
+  ctx.effect(() => registerToolOnce(ctx, {
     ...READ_TOOL,
     output: TEXT_OUTPUT,
     async execute(args) {
@@ -308,7 +340,7 @@ export function apply(ctx, config = {}) {
               if (scope === 'sessions') { options.memoryOnly = false; options.excludeFiles = true }
               if (scope === 'files') options.kinds = ['file']
               const started = Date.now()
-              const result = index.search(options)
+              const result = await queryRunner.search(options)
               if (result.error !== undefined) {
                 sendJson(res, { ok: false, error: result.error }, 400)
                 return
@@ -430,12 +462,13 @@ export function apply(ctx, config = {}) {
       void state.worker.terminate()
       state.worker = null
     }
+    queryRunner.dispose()
     index.close()
   }, 'dsh-search: teardown')
 
   // 供其它插件/诊断使用：把只读检索面暴露成一个服务。
   ctx.effect(() => ctx.provide('dshSearch', {
-    search: options => index.search(options),
+    search: options => queryRunner.search(options),
     doc: id => index.doc(id),
     status,
     build: startBuild,

@@ -106,6 +106,11 @@ export const SEARCH_TOOL = {
         type: 'number',
         description: '最多返回几条，默认 30（config.defaultLimit），上限 100。',
       },
+      sort: {
+        type: 'string',
+        enum: ['relevance', 'time-desc', 'time-asc'],
+        description: '排序方式。relevance=按相关度（默认，标题/用户消息等关键位置优先）；time-desc=按时间倒序（最新的在前，用于“按时间顺序看某事的发展”）；time-asc=按时间正序。',
+      },
     },
     required: ['query'],
   },

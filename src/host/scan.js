@@ -17,7 +17,14 @@ import { decodeFrame, decodeTornFrame, scanFrames } from './zstd.js'
 
 /** 会话日志文件名（zstd 与明文两种）。 */
 function logFileNames() {
-  return ['session.jsonl.zstd', 'session.jsonl']
+  // ★ 2026-11-08 修复：DSH 0.2.x 起会话日志改名成 `session.v4.jsonl.zstd`。
+  // 旧列表只列了 `session.jsonl.zstd` / `session.jsonl`，于是**新格式会话从来没被索引过**：
+  // 实测磁盘上 session.jsonl.zstd 280 个（8-9 月的旧会话），
+  // session.v4.jsonl.zstd 353 个（10-11 月的新会话，含当前在跑的会话）——后者一个都没进索引，
+  // 导致"按时间排序看到的最新内容停在 2026-10-06"。
+  //
+  // 顺序即优先级：v4 在前（当前在用的格式），旧名在后（兼容历史）。
+  return ['session.v4.jsonl.zstd', 'session.jsonl.zstd', 'session.v4.jsonl', 'session.jsonl']
 }
 
 /** 目录名 → 会话 id：段名可能带也可能不带 `session-` 前缀。 */
@@ -64,6 +71,10 @@ export function scanSessionDir(dir, projectKey, state, sink, limits = {}) {
   }
   const name = logFileNames().find(candidate => names.includes(candidate))
   if (name === undefined) return { ...stats, missing: true }
+  // 把实际文件名带回上层：同一会话目录里可能同时存在
+  // `session.jsonl.zstd`（旧，9347 行）与 `session.v4.jsonl.zstd`（新，1087 行，去重投影），
+  // 两者游标语义不同，**必须分开记**，否则一个的 offset 会覆盖另一个（实测 21 个会话冲突）。
+  stats.logName = name
   const path = join(dir, name)
   let stat
   try {
@@ -173,6 +184,12 @@ export function scanSessionDir(dir, projectKey, state, sink, limits = {}) {
     }
   }, stats)
 
+  // cursorKey：会话 id + 实际日志文件名。
+  // 同一会话目录可能同时存在 `session.jsonl.zstd`（旧格式，9347 行）与
+  // `session.v4.jsonl.zstd`（新格式，1087 行去重投影），二者游标语义不同，
+  // 必须分开记，否则一个的 byteOffset 会覆盖另一个（实测 21 个会话出现双份）。
+  stats.cursorKey = `${sessionId}\u0000${name ?? ''}`
+  stats.logName = name ?? ''
   return stats
 }
 
@@ -215,7 +232,13 @@ export function scanSessions(root, known, sink) {
       }
       if (!dirStat.isDirectory()) continue
       const sessionId = canonicalSessionId(segment)
-      const state = known.get(sessionId)
+      // 游标按「会话 id + 文件名」查：先看 v4，再看旧名（与 logFileNames 的顺序一致）。
+      // 只要其中任一格式有游标，就用那份；两个都第一次扫时 state 为 undefined。
+      let state
+      for (const candidate of logFileNames()) {
+        const hit = known.get(`${sessionId}\u0000${candidate}`)
+        if (hit !== undefined) { state = hit; break }
+      }
       totals.sessions += 1
       const result = scanSessionDir(dir, projectKey, state, sink)
       if (result.missing === true) {
@@ -233,6 +256,15 @@ export function scanSessions(root, known, sink) {
       totals.bytes += result.bytes
       sink.onFile({
         sessionId,
+        // ★ 2026-11-10 修复：cursorKey **必须**带下去。
+        // 上一版在 saveFileState 里用了 `state.cursorKey ?? state.sessionId`，
+        // 但这里从来没传 cursorKey ⇒ 全部回退成裸 sessionId；
+        // 而下面 scanSessions 查 known 用的是 `${sessionId}\u0000${filename}` ⇒
+        // **永远查不到游标** ⇒ unchanged 恒不成立 ⇒ 每次全量重扫 ⇒
+        // writeBatch 是纯 insert（docs 表无唯一约束）⇒ 文档无限重复。
+        // 实测后果：docs 从 39 万涨到 **2667 万**，index.sqlite 涨到 **68GB**，
+        // 磁盘被写满（100%），微信被系统强制退出、工具返回 ENOSPC。
+        cursorKey: result.cursorKey,
         projectKey,
         dir,
         size: result.size,
