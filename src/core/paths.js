@@ -67,7 +67,7 @@ export function defaultFileRoots(env = process.env, home = homedir()) {
     .filter(entry => entry !== '')
 }
 
-/** 项目键解码：--Users-mac-foo-- → ~/foo。
+/** 项目键解码：--Users-you-foo-- → ~/foo。
  *  DSH 用 ~XXXX~ 转义特殊字符（空格等），这里只做展示用的人类可读还原。 */
 export function decodeProjectKey(key) {
   if (typeof key !== 'string' || key.length < 4) return key
