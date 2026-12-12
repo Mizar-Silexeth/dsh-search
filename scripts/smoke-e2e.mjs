@@ -58,7 +58,7 @@ console.log('LAST_RESULT', JSON.stringify(status.lastResult))
 console.log('INDEX', JSON.stringify(status.index))
 console.log('DB_MB', status.dbExists ? (statSync(status.dbPath).size / 1e6).toFixed(1) : 'n/a')
 
-const samples = ['任务看板', '长期记忆', '回收站', '安全加固', 'local-guard', '会话标题']
+const samples = ['任务看板', '长期记忆', '回收站', '安全加固', '加固清单', '会话标题']
 for (const query of samples) {
   const out = await call(`/plugins/dsh-search/search?query=${encodeURIComponent(query)}&limit=5`)
   const kinds = (out.hits ?? []).map(hit => `${hit.kind}${hit.sessionTitle === null ? '' : `@${String(hit.sessionTitle).slice(0, 12)}`}`)
