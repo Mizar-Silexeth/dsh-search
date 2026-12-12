@@ -187,7 +187,7 @@ export class SearchIndex {
     db.exec('create index docs_memory on docs(memory_id)')
     // ★ 2026-11-10 加固：文档唯一性必须由**数据库**保证，不能只靠调用方自觉。
     //
-    // 事故背景（本机既往事故编号已隐去）：游标 bug 导致每次扫描都判定"需要全量重扫"，
+    // 事故背景（本机 2026-11-10 的扫描事故复盘）：游标 bug 导致每次扫描都判定"需要全量重扫"，
     // 而 writeBatch 是纯 insert、docs 表又没有唯一约束 ⇒ 同一批文档被反复插入，
     // 39 万条涨到 2667 万条，index.sqlite 撑到 68GB，磁盘 100%，微信被系统杀掉。
     //
